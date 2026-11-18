@@ -8,8 +8,12 @@ diagram_gen pipeline unchanged.
 (built by rag_retrieval/build_val50_datasets.py, used only for hyperparameter
 tuning) and writes <out-root>/<subset>_val50/sample{i}."""
 
+import hashlib
 import io
+import json
 import os
+import random
+import tempfile
 import re
 import subprocess
 import sys
@@ -24,6 +28,7 @@ sys.path.insert(0, SIMIT_ROOT + "/similar_samples_llms_eval_lite")
 
 from datasets import load_dataset, load_from_disk
 from mstar import MStarClient
+from examples.diagram_gen import sandbox as _sandbox
 from examples.diagram_gen.pipeline import generate_visualization
 from examples.diagram_gen.sandbox import clean_response
 from examples.diagram_gen.verify import verify
@@ -287,11 +292,28 @@ def _restart_server(max_attempts: int = 3) -> bool:
             print(f"  [watchdog] image warmup failed (attempt {attempt + 1}), retrying...")
             continue
 
+        _warm_shapes(c)
         print("  [watchdog] server back up")
         return True
 
     print("  [watchdog] WARN: server did not recover after all restart attempts")
     return False
+
+
+def _warm_shapes(c: MStarClient) -> None:
+    """Send two image+text chats of different sizes after (re)starting the server. A fresh server
+    compiles its first multimodal prompt for that exact shape and recompiles with dynamic shapes on
+    the next one; the two paths differ slightly numerically, so without this the first sample after
+    every (re)start would not reproduce under --seed."""
+    from PIL import Image
+    for n in (1, 3):
+        buf = io.BytesIO()
+        Image.new("RGB", (64 * n, 48 * n), (120, 120, 120)).save(buf, format="PNG")
+        try:
+            c.chat(f"Warm-up {n}: " + "describe this image. " * (5 * n), images=buf.getvalue(),
+                   think_mode=False, max_output_tokens=8, temperature=0.0)
+        except Exception as e:
+            print(f"  [startup] shape warmup {n} failed: {e}")
 
 
 def _make_client() -> MStarClient:
@@ -374,6 +396,15 @@ _VERIFY_STRATEGY = "informed"  # overridden by --no-verify: sets this to "none",
     # (the default) non-NATURAL categories never call the critic either, so nothing in a
     # sample ever gets verified. --discard-unverified/--verify-all/--confidence-threshold
     # are then no-ops (nothing left to discard/threshold), so don't combine them with this.
+_SEED: int | None = None  # overridden by --seed=N. None (default) = the original unseeded behavior
+    # that produced the reported pools: mstar derives each request's sampling/noise seed from a
+    # random uuid4 request id. With N set, every source of randomness in a sample's synthesis is a
+    # function of (N, subset, sample index) -- see _install_request_seeding() and _seed_sample().
+_INDICES: list[int] | None = None  # overridden by --indices=<file> (one index per line): process
+    # only these samples instead of range(start_idx, limit).
+_FILL: int | None = None  # overridden by --fill=N: a sample is done once N slots are accepted
+    # (default K). The triplet prompt and the attempt budget still use K, so under a fixed --seed the
+    # accepted slots are exactly the first N slots of a full K run -- for when only those are read.
 GEN_WIDTH = 400
 GEN_HEIGHT = 400
 
@@ -551,6 +582,77 @@ _FORMAT_REMINDER = (
 )
 
 
+_seed_ctx: dict = {"sample": None, "counts": {}}
+
+
+def _derive_seed(*parts) -> int:
+    return int.from_bytes(hashlib.sha256("|".join(map(str, parts)).encode()).digest()[:4], "little")
+
+
+def _media_digest(item) -> bytes:
+    if isinstance(item, tuple):  # (filename, bytes)
+        item = item[1]
+    if isinstance(item, (str, Path)):
+        item = Path(item).read_bytes()
+    return hashlib.sha256(item).digest()
+
+
+def _install_request_seeding() -> None:
+    """--seed: every server request (chat and image generation, from any MStarClient instance,
+    including the fresh clients pipeline.py creates) carries an explicit `seed`, which mstar's
+    conductor uses for text sampling and diffusion noise instead of the uuid4-derived one. The
+    seed is a function of (N, current sample, request content, how often this exact request was
+    already sent for this sample): identical retries draw fresh samples, and an extra watchdog
+    probe does not shift the seeds of later requests. Greedy (temperature 0) calls are unaffected."""
+    orig = MStarClient.generate
+
+    def generate(self, *, text=None, images=None, audio=None, video=None, output_modalities=("text",), **kw):
+        if kw.get("seed") is None:
+            h = hashlib.sha256(json.dumps(
+                [text, list(output_modalities), {k: v for k, v in kw.items() if k not in ("stream", "request_id")}],
+                sort_keys=True, default=str).encode())
+            for media in (images, audio, video):
+                for item in (media if isinstance(media, list) else [] if media is None else [media]):
+                    h.update(_media_digest(item))
+            key = h.hexdigest()
+            n = _seed_ctx["counts"].get(key, 0)
+            kw["seed"] = _derive_seed(_SEED, _seed_ctx["sample"], key, n)
+            res = orig(self, text=text, images=images, audio=audio, video=video, output_modalities=output_modalities, **kw)
+            # Counted only once answered: a request that failed (e.g. the server was not up yet) is
+            # resent with the same seed instead of shifting the seeds of everything after it.
+            _seed_ctx["counts"][key] = n + 1
+            return res
+        return orig(self, text=text, images=images, audio=audio, video=video, output_modalities=output_modalities, **kw)
+
+    MStarClient.generate = generate
+
+    # A max-length triplet response (1800 tokens) takes about as long as the 120s client timeout,
+    # so whether a request is abandoned would depend on GPU speed, and an abandoned request keeps
+    # running server-side, overlapping (and batching) with the next one. Seeded clients wait up to
+    # the server's own 600s request timeout instead.
+    orig_init = MStarClient.__init__
+
+    def __init__(self, *args, **kw):
+        orig_init(self, *args, **kw)
+        self.timeout = max(self.timeout, 600.0)
+
+    MStarClient.__init__ = __init__
+
+
+def _seed_sample(subset: str, idx: int) -> None:
+    """--seed: reset the per-sample seed state. Client-side randomness besides the server
+    requests: model-written plotting scripts (random / numpy / hash order, via
+    sandbox.SCRIPT_SEED) and tempfile names, which reach repair prompts through the tracebacks
+    of failed renders (the sandbox runs scripts in a TemporaryDirectory)."""
+    s = _derive_seed(_SEED, subset, idx)
+    _seed_ctx["sample"] = f"{subset}/{idx}"
+    _seed_ctx["counts"] = {}
+    _sandbox.SCRIPT_SEED = s
+    names = tempfile._get_candidate_names()
+    names._rng = random.Random(s)
+    names._rng_pid = os.getpid()
+
+
 def generate_synthetic_examples(
     client: MStarClient, image, k: int = K, max_attempts: int = 3, think_mode: bool = True,
     question: str | None = None,
@@ -622,7 +724,7 @@ def _sample_done(subset: str, idx: int) -> bool:
     sample_dir = _subset_dir(subset) / f"sample{idx}"
     if (sample_dir / "SHORTFALL.txt").exists():
         return True
-    return _sample_accepted_count(sample_dir) >= K
+    return _sample_accepted_count(sample_dir) >= _FILL
 
 
 def generate_fixed_image(
@@ -699,7 +801,7 @@ def _fill_slots_dfs(client: MStarClient, image, sample_dir: Path, triples_queue:
     _fill_slots_bfs's docstring for why this is no longer the default -- most
     of that budget is spent on triplets that were going to fail anyway."""
     total_attempts = 0
-    while accepted < K and total_attempts < _MAX_TRIPLET_ATTEMPTS:
+    while accepted < _FILL and total_attempts < _MAX_TRIPLET_ATTEMPTS:
         if not triples_queue:
             fresh = generate_synthetic_examples(client, image, 1, think_mode=_THINK_MODE, question=question)
             if not fresh:
@@ -811,7 +913,7 @@ def _fill_slots_bfs(client: MStarClient, image, sample_dir: Path, triples_queue:
     # repair rounds so phase 1 can't spend the entire budget on ever-fresh
     # triplets and leave nothing for phase 2+.
     phase1_budget = max(K, _MAX_TRIPLET_ATTEMPTS - K)
-    while accepted < K and total_attempts < phase1_budget:
+    while accepted < _FILL and total_attempts < phase1_budget:
         if not triples_queue:
             fresh = generate_synthetic_examples(client, image, 1, think_mode=_THINK_MODE, question=question)
             if not fresh:
@@ -824,10 +926,10 @@ def _fill_slots_bfs(client: MStarClient, image, sample_dir: Path, triples_queue:
 
     # Phase 2+: repair rounds, one full-strength attempt per candidate per
     # round, round-robin over whatever's still unfilled.
-    while accepted < K and total_attempts < _MAX_TRIPLET_ATTEMPTS and retry_pool:
+    while accepted < _FILL and total_attempts < _MAX_TRIPLET_ATTEMPTS and retry_pool:
         next_pool = []
         for question, answer, description in retry_pool:
-            if accepted >= K or total_attempts >= _MAX_TRIPLET_ATTEMPTS:
+            if accepted >= _FILL or total_attempts >= _MAX_TRIPLET_ATTEMPTS:
                 next_pool.append((question, answer, description))
                 continue
             if not try_one(question, answer, description, single_shot=False):
@@ -838,6 +940,8 @@ def _fill_slots_bfs(client: MStarClient, image, sample_dir: Path, triples_queue:
 
 
 def process_sample(client: MStarClient, subset: str, idx: int, example: dict, cfg: dict) -> None:
+    if _SEED is not None:
+        _seed_sample(subset, idx)
     sample_dir = _subset_dir(subset) / f"sample{idx}"
     if _sample_done(subset, idx):
         print(f"  sample{idx}: already done, skipping")
@@ -875,7 +979,7 @@ def process_sample(client: MStarClient, subset: str, idx: int, example: dict, cf
         question=question_text if (_FIXED_QUESTION_PROMPT or _FIXED_IMAGE_PROMPT) else None,
     )
 
-    if accepted < K:
+    if accepted < _FILL:
         print(f"  sample{idx}: only {accepted}/{K} accepted after {total_attempts} triplet attempts, shipping short")
         (sample_dir / "SHORTFALL.txt").write_text(
             f"only {accepted}/{K} synths accepted after {total_attempts} triplet attempts\n"
@@ -891,8 +995,9 @@ def process_subset(subset: str, cfg: dict, limit: int | None = None, start_idx: 
     else:
         ds = load_dataset("lmms-lab/LMMs-Eval-Lite", subset)["lite"]
     n = len(ds) if limit is None else min(limit, len(ds))
-    print(f"\n=== {subset} [{_SPLIT}] ({n}/{len(ds)} samples, start={start_idx}) ===")
-    for idx in range(start_idx, n):
+    idxs = range(start_idx, n) if _INDICES is None else [i for i in _INDICES if i < n]
+    print(f"\n=== {subset} [{_SPLIT}] ({len(idxs)}/{len(ds)} samples, start={start_idx}, indices={_INDICES is not None}) ===")
+    for idx in idxs:
         # Check before ds[idx]: decoding a dataset row costs ~0.5s, which
         # multiplied by 8500 mostly-done samples makes each sweep pass slow.
         if _sample_done(subset, idx):
@@ -907,7 +1012,7 @@ def process_subset(subset: str, cfg: dict, limit: int | None = None, start_idx: 
                 _record_error()
             except Exception as re:
                 print(f"  ERROR in _record_error: {re} — continuing")
-    return sum(1 for idx in range(start_idx, n) if not _sample_done(subset, idx))
+    return sum(1 for idx in idxs if not _sample_done(subset, idx))
 
 
 def _ensure_server_running() -> None:
@@ -951,10 +1056,12 @@ def _ensure_server_running() -> None:
             except Exception:
                 time.sleep(5)
         if not healthy:
+            # Not returning: the chat warmup below restarts a server that never came up, and every
+            # run then starts from the same warmed-up server (which --seed reproducibility needs).
             print(f"  [startup] WARNING: server never responded to /health")
-            return
-        print(f"  [startup] server healthy at {_SERVER_URL}")
-        time.sleep(10)
+        else:
+            print(f"  [startup] server healthy at {_SERVER_URL}")
+            time.sleep(10)
 
     # Warmup: verify chat works (triggers and waits for model loading).
     # Use a long timeout (600s) since NFS model loading can take 10+ minutes.
@@ -1007,11 +1114,13 @@ def _ensure_server_running() -> None:
         except Exception as e:
             print(f"  [startup] image warmup error (attempt {attempt}): {e}, retrying in 15s...")
             time.sleep(15)
+    _warm_shapes(c)
     print(f"  [startup] server ready at {_SERVER_URL}")
 
 
 def main():
     global _SERVER_URL, _SERVER_GPU, _SOCKET_PATH_PREFIX, OUT_ROOT, _VERIFY_ALL, _SPLIT
+    global _SEED, _INDICES, _FILL
     global _THINK_MODE, _VERIFY_THINK_MODE, _DISCARD_UNVERIFIED, _CONFIDENCE_THRESHOLD, _VERIFY_CRITERION, K, _MAX_TRIPLET_ATTEMPTS, _STRATEGY, _VERIFY_STRATEGY, _FORCE_NATURAL, _NO_DIVERSITY_PROMPT, _FIXED_QUESTION_PROMPT, _FIXED_IMAGE_PROMPT
     subsets = sys.argv[1:] or list(SUBSET_CONFIG)
     limit = None
@@ -1082,8 +1191,31 @@ def main():
         elif arg == "--fixed-image-prompt":
             _FIXED_IMAGE_PROMPT = True
             subsets.remove(arg)
+        elif arg.startswith("--seed="):
+            _SEED = int(arg.split("=", 1)[1])
+            subsets.remove(arg)
+        elif arg.startswith("--indices="):
+            _INDICES = [int(l) for l in Path(arg.split("=", 1)[1]).read_text().split()]
+            subsets.remove(arg)
+        elif arg.startswith("--fill="):
+            _FILL = int(arg.split("=", 1)[1])
+            subsets.remove(arg)
     if _MAX_TRIPLET_ATTEMPTS is None:
         _MAX_TRIPLET_ATTEMPTS = K * 4
+    if _FILL is None:
+        _FILL = K
+    assert 1 <= _FILL <= K, f"--fill must be in [1, K={K}], got {_FILL}"
+    if _SEED is not None:
+        # Hash order (set/dict-of-str iteration) is the one randomness source a seed set after
+        # startup cannot reach: re-exec with PYTHONHASHSEED derived from the seed.
+        hash_seed = str(_derive_seed(_SEED, "PYTHONHASHSEED"))
+        if os.environ.get("PYTHONHASHSEED") != hash_seed:
+            sys.stdout.flush()
+            os.execve(sys.executable, [sys.executable] + sys.argv, {**os.environ, "PYTHONHASHSEED": hash_seed})
+        # The M* server this script starts runs in deterministic mode (see mstar/__init__.py):
+        # without it, benchmark-based kernel autotuning can differ between server starts.
+        os.environ["MSTAR_DETERMINISTIC"] = "1"
+        _install_request_seeding()
     print(f"Using server: {_SERVER_URL} (GPU {_SERVER_GPU})")
     print(
         f"K={K} think_mode={_THINK_MODE} verify_think_mode={_VERIFY_THINK_MODE} verify_all={_VERIFY_ALL} "
@@ -1091,6 +1223,9 @@ def main():
         f"verify_criterion={_VERIFY_CRITERION} max_triplet_attempts={_MAX_TRIPLET_ATTEMPTS} strategy={_STRATEGY} "
         f"verify_strategy={_VERIFY_STRATEGY} force_natural={_FORCE_NATURAL} no_diversity_prompt={_NO_DIVERSITY_PROMPT} "
         f"fixed_question_prompt={_FIXED_QUESTION_PROMPT} fixed_image_prompt={_FIXED_IMAGE_PROMPT}"
+        + (f" seed={_SEED}" if _SEED is not None else "")
+        + (f" fill={_FILL}" if _FILL != K else "")
+        + (f" indices={len(_INDICES)}" if _INDICES is not None else "")
     )
     _ensure_server_running()
     # Multi-pass: a single pass leaves holes (server stalls, <K parsed triples,

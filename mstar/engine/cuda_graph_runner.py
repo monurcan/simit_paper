@@ -550,7 +550,7 @@ class CudaGraphRunner:
                 if config.compile:
                     forward = torch.compile(
                         forward,
-                        mode="max-autotune-no-cudagraphs",
+                        mode=None if os.environ.get("MSTAR_DETERMINISTIC") == "1" else "max-autotune-no-cudagraphs",  # benchmark-picked GEMMs vary per start
                         fullgraph=False,
                         dynamic=False,
                     )
@@ -2054,7 +2054,7 @@ class StatelessCudaGraphRunner:
         if config.compile:
             fwd = torch.compile(
                 fwd,
-                mode="max-autotune-no-cudagraphs",
+                mode=None if os.environ.get("MSTAR_DETERMINISTIC") == "1" else "max-autotune-no-cudagraphs",  # benchmark-picked GEMMs vary per start
                 fullgraph=False,
                 dynamic=False,
             )

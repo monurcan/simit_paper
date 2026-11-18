@@ -98,14 +98,25 @@ MAX_DIM = 2000  # pixels -- tightened from 3000 after a real case slipped throug
 MAX_ASPECT_RATIO = 9.0  # longest side / shortest side
 
 
+# Set by similar_samples_llms_eval_lite/synthesize_vqa.py --seed (per sample). None (default)
+# runs scripts unseeded, as before; an int seeds random/numpy and hash order in the script,
+# since model-written plotting code sometimes draws random data (e.g. scatter points).
+SCRIPT_SEED: int | None = None
+
+
 def run_script(code: str, workdir: Path) -> tuple[bool, str]:
     script_path = workdir / "script.py"
-    script_path.write_text(GEOMETRY_HELPERS_SRC + "\n" + TEXT_OVERLAP_FIX_SRC + "\n" + code)
+    env = {"MPLBACKEND": "Agg", "PATH": "/usr/bin:/bin"}
+    preamble = ""
+    if SCRIPT_SEED is not None:
+        preamble = f"import random as _seed_random, numpy as _seed_np; _seed_random.seed({SCRIPT_SEED}); _seed_np.random.seed({SCRIPT_SEED})\n"
+        env["PYTHONHASHSEED"] = str(SCRIPT_SEED)
+    script_path.write_text(preamble + GEOMETRY_HELPERS_SRC + "\n" + TEXT_OVERLAP_FIX_SRC + "\n" + code)
     try:
         proc = subprocess.run(
             [sys.executable, str(script_path)],
             cwd=workdir, capture_output=True, text=True, timeout=20,
-            env={"MPLBACKEND": "Agg", "PATH": "/usr/bin:/bin"},
+            env=env,
         )
     except subprocess.TimeoutExpired:
         return False, "Execution timed out after 20s"

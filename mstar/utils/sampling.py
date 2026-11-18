@@ -16,6 +16,7 @@ Usage:
 """
 
 import logging
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
@@ -190,6 +191,20 @@ def fused_temperature_softmax(
         # config cache growing, and sync only then -- steady state stays sync-free.
         cache = getattr(_fused_sampling_prep_kernel, "cache", None)
         cache_size_before = len(cache) if cache is not None else 0
+        if os.environ.get("MSTAR_DETERMINISTIC") == "1":
+            # One fixed config: the autotuner's benchmark-based pick can differ between server
+            # starts, and BLOCK_SIZE changes the softmax reduction order (see mstar/__init__.py).
+            _fused_sampling_prep_kernel.fn[grid](
+                logits, temperature, pen_ptr, mask_ptr, probs,
+                V,
+                logits.stride(0), logits.stride(1),
+                probs.stride(0), probs.stride(1),
+                mask_stride_b, mask_stride_v,
+                BLOCK_SIZE=16384, num_warps=8, num_stages=2,
+                APPLY_PENALTY=apply_penalty,
+                INCLUDE_GREEDY=include_greedy,
+            )
+            return probs
         _fused_sampling_prep_kernel[grid](
             logits, temperature, pen_ptr, mask_ptr, probs,
             V,

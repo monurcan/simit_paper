@@ -12,6 +12,7 @@ Stateful engines (paged KV cache, FlashInfer planning, sampling, CFG) live in
 """
 
 import logging
+import os
 from dataclasses import dataclass
 
 import torch
@@ -507,7 +508,8 @@ class StatelessEngine(BaseEngine):
             return
 
         for node_name, submodule in self.submodules.items():
-            if self.config.apply_torch_compile:
+            # MSTAR_DETERMINISTIC: stay eager (shape-history-dependent kernels, see kv_cache_engine.py).
+            if self.config.apply_torch_compile and os.environ.get("MSTAR_DETERMINISTIC") != "1":
                 self._apply_torch_compile(node_name, submodule)
             if self.config.cuda_graph_capable:
                 self._capture_codec_graphs(node_name, submodule)

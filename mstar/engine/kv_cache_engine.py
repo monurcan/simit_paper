@@ -209,7 +209,9 @@ class KVCacheEngine(BaseEngine):
         code gets baked into CUDA graphs when captured. Must be called BEFORE
         CUDA graph capture.
         """
-        if not torch.cuda.is_available():
+        # MSTAR_DETERMINISTIC: stay eager. With dynamic=None the kernels depend on which shapes
+        # arrived first, so outputs would depend on earlier traffic.
+        if not torch.cuda.is_available() or os.environ.get("MSTAR_DETERMINISTIC") == "1":
             return
 
         for node_name, submodule_mgmt in self.submodule_management.items():
