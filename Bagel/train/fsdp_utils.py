@@ -18,6 +18,7 @@ from torch.distributed.fsdp import (
     FullStateDictConfig,
     StateDictType,
 )
+from torch.distributed.fsdp._common_utils import clean_tensor_name
 from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
 from safetensors.torch import load_file, save_file
 
@@ -125,7 +126,21 @@ class FSDPCheckpoint:
         # Optimizer/scheduler states are skipped: these one-shot fine-tunes always restart
         # from the base pretrained checkpoint (resume_model_only=True, finetune_from_ema=True)
         # and never resume from an in-progress run, so that state would just be dead weight.
-        if ema_model is not None:
+        if ema_model is not None and save_lora_only and dist.get_world_size() == 1:
+            # Single process (use_orig_params=True): the EMA model's LoRA parameters already hold
+            # their full tensors, so read just those instead of gathering the whole model to CPU
+            # (the full gather briefly needs ~180GB of extra host RAM at every mid-training save).
+            # Writes the same bytes as the full-gather path below.
+            ema_state_dict = {
+                clean_tensor_name(n): p.detach().to(torch.bfloat16).cpu().clone()
+                for n, p in ema_model.named_parameters() if "lora_" in n
+            }
+            save_file(ema_state_dict, os.path.join(save_path, "ema.safetensors"))
+            if lora_config is not None:
+                with open(os.path.join(save_path, "lora_config.json"), "w") as f:
+                    json.dump(lora_config, f, indent=2)
+            del ema_state_dict
+        elif ema_model is not None:
             with FSDP.state_dict_type(
                 ema_model,
                 StateDictType.FULL_STATE_DICT,

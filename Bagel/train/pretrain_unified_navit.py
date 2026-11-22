@@ -255,6 +255,11 @@ class TrainingArguments:
         default=4396,
         metadata={"help": "Base random seed; actual seed is offset by rank for DDP."}
     )
+    deterministic: bool = field(
+        default=False,
+        metadata={"help": "torch.use_deterministic_algorithms(True): bitwise-reproducible training on a given GPU type "
+                          "(deterministic memory-efficient attention backward; needs CUBLAS_WORKSPACE_CONFIG=:4096:8; ~1.5x slower)."}
+    )
     auto_resume: bool = field(
         default=False,
         metadata={"help": "Automatically pick up the latest checkpoint found in checkpoint_dir."}
@@ -511,6 +516,8 @@ def main():
     # Set seed:
     seed = training_args.global_seed * dist.get_world_size() + dist.get_rank()
     set_seed(seed)
+    if training_args.deterministic:
+        torch.use_deterministic_algorithms(True)
 
     # Setup model:
     if training_args.finetune_from_hf:

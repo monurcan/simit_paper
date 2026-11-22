@@ -28,6 +28,10 @@ fi
 WARMUP_STEPS=$((TOTAL_STEPS / 10))
 [ "$WARMUP_STEPS" -lt 1 ] && WARMUP_STEPS=1
 
+# SIMIT_DETERMINISTIC=1: bitwise-reproducible training on a given GPU type (~1.5x slower).
+DETERMINISTIC=False
+if [ -n "$SIMIT_DETERMINISTIC" ]; then export CUBLAS_WORKSPACE_CONFIG=:4096:8; DETERMINISTIC=True; fi
+
 cd "$SIMIT_ROOT/Bagel"
 export MASTER_ADDR=localhost
 export MASTER_PORT=$((20000 + $$ % 20000))
@@ -70,4 +74,5 @@ RUN_NAME="$(basename "$CKPT_DIR")"
   --results_dir "$SIMIT_DATA/train_logs/$RUN_NAME" \
   --checkpoint_dir "$CKPT_DIR" \
   --wandb_offline True \
-  --wandb_name "$RUN_NAME"
+  --wandb_name "$RUN_NAME" \
+  --deterministic "$DETERMINISTIC"

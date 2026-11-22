@@ -75,7 +75,7 @@ def load_prob(path: Path):
     return d.get("avg_answer_prob")
 
 
-def build_records(bench_name, epsilon, A0, A1, B, T_low, T_high, disable_df, disable_adaptive_k, with_description=False):
+def build_records(bench_name, epsilon, A0, A1, B, T_low, T_high, disable_df, disable_adaptive_k, with_description=False, question_suffix=""):
     bench_dir = SRC_ROOT / bench_name
     tau = compute_tau(epsilon, A0, A1, B)
     records = []
@@ -134,7 +134,7 @@ def build_records(bench_name, epsilon, A0, A1, B, T_low, T_high, disable_df, dis
                 {
                     "image": str(img.relative_to(SRC_ROOT)),
                     "conversations": [
-                        {"from": "human", "value": f"<image>\n{question}"},
+                        {"from": "human", "value": f"<image>\n{question}{question_suffix}"},
                         {"from": "gpt", "value": answer},
                     ],
                 }
@@ -187,7 +187,11 @@ def main():
     ap.add_argument("--with-description", action="store_true",
                      help="Prepend the synthetic sample's generation-time description "
                           "text ('The figure shows: ...') to the question.")
+    ap.add_argument("--question-suffix", default="",
+                    help="Text appended to every training question, e.g. the evaluation task's post-prompt "
+                         "so training and evaluation prompts match (escape sequences such as \\n are decoded).")
     args = ap.parse_args()
+    args.question_suffix = args.question_suffix.encode().decode("unicode_escape")
     global SRC_ROOT, NUM_GENERATIONS
     SRC_ROOT = Path(SIMIT_DATA) / POOLS[args.pool][0]
     NUM_GENERATIONS = POOLS[args.pool][1]
@@ -200,6 +204,7 @@ def main():
         records, stats = build_records(
             bench_name, args.epsilon, args.A0, args.A1, args.B, args.T_low, args.T_high,
             args.disable_df, args.disable_adaptive_k, with_description=args.with_description,
+            question_suffix=args.question_suffix,
         )
         jsonl_path = out_dir / f"{bench_name}.jsonl"
         with jsonl_path.open("w") as f:
