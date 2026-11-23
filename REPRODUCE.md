@@ -51,6 +51,45 @@ Use `Bagel/.venv/bin/python` for the Python scripts. Results of zero-shot and TT
 `$SIMIT_DATA/baselines/<method>/<bench>/`; the finalize steps print per-benchmark scores, domain means and
 the mean relative gain ("Av. Gain").
 
+### Fixed seeded configurations (no sweep)
+Single runs for AI2D (SIMIT-ICL) and OK-VQA / NoCaps (SIMIT-FT, Test-Set). Unlike the sweep rows above, their
+settings are fixed rather than selected on `<task>_val50`. On H100 they give AI2D Lite 87.4 (zero-shot 86.4),
+OK-VQA Lite 56.8-57.7 and NoCaps Lite CIDEr 0.916-0.953 (ranges over pools and training seeds). Seeded synthesis
+and `SIMIT_DETERMINISTIC=1` training are bitwise reproducible on one GPU type; another GPU type gives a different
+pool, so expect scores around these. Start from a fresh `$SIMIT_DATA` (synthesis resumes existing sample folders).
+Synthesis chunks are independent and can run in parallel, one GPU each.
+```bash
+MODEL=$SIMIT_ROOT/Bagel/models/BAGEL-7B-MoT
+# AI2D, SIMIT-ICL (nodf4 pool)
+for c in $(seq 0 9); do
+  similar_samples_llms_eval_lite/run_synthesis.sh nodf4 lite ai2d --seed=0 --indices=similar_samples_llms_eval_lite/indices/ai2d_lite_seed0_chunk$c.txt
+done
+Bagel/.venv/bin/python similar_samples_llms_eval_lite/compute_confidence.py --mode full \
+    --datasets $SIMIT_DATA/generated_samples_discard_unverified_no_diff_filtering_4_samples
+(cd Bagel && ./run_bagel_icl_eval.sh $MODEL ai2d_lite $SIMIT_DATA/fixed/ai2d_icl 8 1 1 0.26940803891592535 \
+    0.1494012029515288 0.39161658223732154 0.23456991076463657 0.3020246532288547 0.5835291978967843 nodf4)
+
+# OK-VQA and NoCaps, SIMIT-FT (Test-Set) (v2 pool, depth-first slot filling)
+for c in $(seq 0 24); do
+  similar_samples_llms_eval_lite/run_synthesis.sh v2 lite ok_vqa_val2014 --seed=1 --strategy=dfs --indices=similar_samples_llms_eval_lite/indices/ok_vqa_val2014_lite_chunk$c.txt
+  similar_samples_llms_eval_lite/run_synthesis.sh v2 lite nocaps_val --seed=0 --strategy=dfs --indices=similar_samples_llms_eval_lite/indices/nocaps_val_lite_chunk$c.txt
+done
+Bagel/.venv/bin/python similar_samples_llms_eval_lite/compute_confidence.py --mode full \
+    --datasets $SIMIT_DATA/generated_samples_discard_unverified_v2
+cd Bagel
+# OK-VQA: the training questions get the task's evaluation post-prompt; 50 steps, evaluate step 30
+.venv/bin/python prepare_vqa_data_v2_dfadaptive.py --tag okvqa_ts --benches ok_vqa_val2014 --pool v2 --epsilon 0.02 \
+    --A0 0.35 --A1 0.6 --B 0.1 --T-low 0 --T-high 1 \
+    --question-suffix "\nWhen the provided information is insufficient, respond with 'Unanswerable'.\nAnswer the question using a single word or phrase."
+SIMIT_DETERMINISTIC=1 ./train_lora.sh data/configs/vqa_ok_vqa_val2014_v2_dfadaptive_okvqa_ts.yaml $SIMIT_DATA/checkpoints/okvqa_ts 50 2e-4 8 16 0.95 10
+./run_bagel_eval.sh $MODEL ok_vqa_val2014_lite $SIMIT_DATA/fixed/okvqa_ts understanding "lora_ckpt_path=$SIMIT_DATA/checkpoints/okvqa_ts/0000030"
+# NoCaps: LoRA rank 64, lr 2e-4, 150 steps, evaluate the final checkpoint
+.venv/bin/python prepare_vqa_data_v2_dfadaptive.py --tag nocaps_ts --benches nocaps_val --pool v2 --epsilon 0.05 \
+    --A0 0.35 --A1 0.6 --B 0.1 --T-low 0 --T-high 1
+SIMIT_DETERMINISTIC=1 ./train_lora.sh data/configs/vqa_nocaps_val_v2_dfadaptive_nocaps_ts.yaml $SIMIT_DATA/checkpoints/nocaps_ts 150 2e-4 64 128 0.95
+./eval_lora_ckpt.sh $SIMIT_DATA/checkpoints/nocaps_ts nocaps_val_lite $SIMIT_DATA/fixed/nocaps_ts
+```
+
 ## 3. Tab. 2 / Tab. 3: ablations (SIMIT-FT, Test-Set)
 Each ablation reuses the validation-selected LoRA settings of SIMIT-FT (Test-Set), 150 steps:
 ```bash
